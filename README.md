@@ -307,6 +307,8 @@ in `src/core/unsupported.ts` (used by the client).
 - A path ignored only on the client is rejected in `enforce`; a path ignored only on the server is
   sealed anyway and opened normally. Keep the same list in both.
 
+Best practice: define the client id, the protected prefix and the ignored paths **once**, in a constants file that is already shared with your clients (for example a server-to-client sync folder, a monorepo package or a generated file), and import it on both sides. Then the lists cannot drift. Only the client secret stays local to each client build.
+
 ## 8b. Revoking clients and rate limiting
 
 - **Block a client id** without rotating the master key: return `null` from `resolveClientSecret`.
