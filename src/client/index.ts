@@ -1,0 +1,152 @@
+import {
+  HEADER_REQUEST,
+  HEADER_RESPONSE,
+  HEADER_SERVER_TIME,
+  compilePathRules,
+  getUnsupportedReason,
+  openResponse,
+  sealRequest,
+} from '../core/index.js';
+import type { PathRule } from '../core/index.js';
+
+export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+
+export interface SecureFetchOptions {
+  readonly clientId: string;
+  /** Client secret: `deriveClientSecret(masterKey, clientId)`. */
+  readonly secret: string;
+  /** Underlying fetch. Defaults to global fetch. */
+  readonly baseFetch?: FetchLike;
+  /** Return false to send everything in plaintext (debugging). */
+  readonly enabled?: () => boolean;
+  /** Only these pathnames are sealed. Default: all. */
+  readonly include?: readonly PathRule[];
+  /** These pathnames are never sealed. */
+  readonly ignore?: readonly PathRule[];
+  /**
+   * Project-specific escape hatch: return true to send a request in plaintext.
+   * Requests the envelope cannot carry (streaming, SSE, FormData, ...) are skipped automatically.
+   */
+  readonly skip?: (request: {
+    readonly url: URL;
+    readonly method: string;
+    readonly headers: Headers;
+  }) => boolean;
+  /** Clock override for tests. */
+  readonly now?: () => number;
+}
+
+const MAX_SKEW_RETRY_MS = 2000;
+
+function headersToRecord(headers: HeadersInit | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  new Headers(headers).forEach((value, key) => {
+    out[key] = value;
+  });
+  return out;
+}
+
+function resolveUrl(input: RequestInfo | URL): URL | null {
+  if (typeof input === 'string' || input instanceof URL) {
+    try {
+      return new URL(input, globalThis.location?.href);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Wraps fetch so JSON requests travel as sealed envelopes and sealed responses are opened.
+ * Requests that cannot be sealed (FormData, streams, SSE, ignored paths, Request objects)
+ * pass through untouched, as do responses without the envelope marker.
+ */
+export function createSecureFetch(options: SecureFetchOptions): FetchLike {
+  const baseFetch: FetchLike =
+    options.baseFetch ?? ((input, init) => globalThis.fetch(input, init));
+  const now = options.now ?? Date.now;
+  const isIncluded = options.include ? compilePathRules(options.include) : () => true;
+  const isIgnored = options.ignore ? compilePathRules(options.ignore) : () => false;
+  let clockOffsetMs = 0;
+
+  const send = async (url: URL, init: RequestInit, method: string): Promise<Response> => {
+    const body = typeof init.body === 'string' ? init.body : undefined;
+    const { envelope, nonce } = sealRequest({
+      clientId: options.clientId,
+      secret: options.secret,
+      method,
+      url: url.pathname + url.search,
+      body,
+      now: now() + clockOffsetMs,
+    });
+    const response = await baseFetch(`${url.origin}${url.pathname}`, {
+      ...init,
+      method: 'POST',
+      body: JSON.stringify(envelope),
+      headers: {
+        ...headersToRecord(init.headers),
+        'content-type': 'application/json',
+        [HEADER_REQUEST]: '1',
+      },
+    });
+
+    const serverTime = Number(response.headers.get(HEADER_SERVER_TIME));
+    if (Number.isFinite(serverTime) && serverTime > 0) {
+      clockOffsetMs = serverTime - now();
+    }
+    if (response.headers.get(HEADER_RESPONSE) === null) {
+      return response;
+    }
+    const opened = openResponse({
+      secret: options.secret,
+      requestNonce: nonce,
+      raw: await response.text(),
+    });
+    if (opened === null) {
+      throw new Error('secure-envelope: invalid response');
+    }
+    const headers = new Headers(response.headers);
+    headers.delete('content-length');
+    headers.set('content-type', opened.contentType);
+    return new Response(opened.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  };
+
+  return async (input, init) => {
+    const url = resolveUrl(input);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const headers = new Headers(init?.headers);
+    const hasNonTextBody = !(
+      init?.body === undefined ||
+      init.body === null ||
+      typeof init.body === 'string'
+    );
+    if (
+      url === null ||
+      options.enabled?.() === false ||
+      getUnsupportedReason({
+        method,
+        header: (name) => headers.get(name) ?? undefined,
+        hasNonTextBody,
+      }) !== null ||
+      !isIncluded(url.pathname) ||
+      isIgnored(url.pathname) ||
+      options.skip?.({ url, method, headers }) === true
+    ) {
+      return baseFetch(input, init);
+    }
+
+    const requestInit = init ?? {};
+    const offsetBefore = clockOffsetMs;
+    const first = await send(url, requestInit, method);
+    // A badly skewed clock is corrected from the server time header; retry once.
+    if (first.status === 400 && Math.abs(clockOffsetMs - offsetBefore) > MAX_SKEW_RETRY_MS) {
+      return send(url, requestInit, method);
+    }
+    return first;
+  };
+}
