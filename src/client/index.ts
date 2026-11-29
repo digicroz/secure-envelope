@@ -1,11 +1,14 @@
 import {
+  HEADER_ENVELOPE,
   HEADER_REQUEST,
   HEADER_RESPONSE,
   HEADER_SERVER_TIME,
+  MAX_HEADER_ENVELOPE_LENGTH,
   compilePathRules,
   getUnsupportedReason,
   openResponse,
   sealRequest,
+  toBase64Url,
 } from '../core/index.js';
 import type { PathRule } from '../core/index.js';
 
@@ -37,6 +40,7 @@ export interface SecureFetchOptions {
 }
 
 const MAX_SKEW_RETRY_MS = 2000;
+const textEncoder = new TextEncoder();
 
 function headersToRecord(headers: HeadersInit | undefined): Record<string, string> {
   const out: Record<string, string> = {};
@@ -80,15 +84,21 @@ export function createSecureFetch(options: SecureFetchOptions): FetchLike {
       body,
       now: now() + clockOffsetMs,
     });
+    // The transport keeps the original method so ordinary REST routes still match.
+    // GET has no body, so its envelope goes in a header (POST fallback if it would be too long).
+    const envelopeJson = JSON.stringify(envelope);
+    const headerValue = method === 'GET' ? toBase64Url(textEncoder.encode(envelopeJson)) : null;
+    const viaHeader = headerValue !== null && headerValue.length <= MAX_HEADER_ENVELOPE_LENGTH;
+    const baseHeaders = { ...headersToRecord(init.headers), [HEADER_REQUEST]: '1' };
     const response = await baseFetch(`${url.origin}${url.pathname}`, {
       ...init,
-      method: 'POST',
-      body: JSON.stringify(envelope),
-      headers: {
-        ...headersToRecord(init.headers),
-        'content-type': 'application/json',
-        [HEADER_REQUEST]: '1',
-      },
+      method: viaHeader ? 'GET' : method === 'GET' ? 'POST' : method,
+      ...(viaHeader
+        ? { body: null, headers: { ...baseHeaders, [HEADER_ENVELOPE]: headerValue } }
+        : {
+            body: envelopeJson,
+            headers: { ...baseHeaders, 'content-type': 'application/json' },
+          }),
     });
 
     const serverTime = Number(response.headers.get(HEADER_SERVER_TIME));

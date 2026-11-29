@@ -5,7 +5,7 @@ import { createSecureFetch } from '../client/index.js';
 import type { FetchLike } from '../client/index.js';
 import { deriveClientSecret } from '../core/index.js';
 import type { EnvelopeMode } from '../core/index.js';
-import { registerSecureEnvelope } from './index.js';
+import { registerSecureEnvelope } from './fastify.js';
 
 const MASTER = 'test-master';
 const clientSecret = deriveClientSecret(MASTER, 'web');
@@ -24,6 +24,9 @@ async function setup(initialMode: EnvelopeMode) {
     body: req.body ?? null,
   }));
   app.get('/open/ping', () => ({ pong: true }));
+  // Plain REST routes: object body from Fastify's default JSON parser, GET and PUT methods.
+  app.get('/rest/items', (req) => ({ query: req.query }));
+  app.put('/rest/items/:id', (req) => ({ body: req.body }));
   await app.ready();
 
   // Bridges the client's fetch to fastify.inject, keeping the sent bytes for replay tests.
@@ -59,9 +62,21 @@ describe('fastify + client', () => {
       method: 'PUT',
       body: '{"n":1}',
     });
-    expect(await res.json()).toEqual({ method: 'PUT', url: '/api/foo?a=1', body: '{"n":1}' });
-    expect(sent[0]?.init.method).toBe('POST');
+    expect(await res.json()).toEqual({ method: 'PUT', url: '/api/foo?a=1', body: { n: 1 } });
+    expect(sent[0]?.init.method).toBe('PUT');
     expect(String(sent[0]?.init.body)).not.toContain('foo');
+  });
+
+  it('works with plain REST routes (GET header transport, PUT object body)', async () => {
+    const { secureFetch } = await setup('enforce');
+    const get = await secureFetch('http://x.test/rest/items?page=2');
+    expect(await get.json()).toEqual({ query: { page: '2' } });
+    const put = await secureFetch('http://x.test/rest/items/1', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ a: 1 }),
+    });
+    expect(await put.json()).toEqual({ body: { a: 1 } });
   });
 
   it('blocks a replayed envelope', async () => {

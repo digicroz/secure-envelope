@@ -1,7 +1,14 @@
 export const PROTOCOL_VERSION = 1 as const;
 
-/** Request header that marks a request body as an envelope. */
+/** Request header that marks a request as sealed. */
 export const HEADER_REQUEST = 'x-se-v';
+/**
+ * GET requests cannot carry a body, so their envelope travels in this header
+ * (base64url of the envelope JSON). All other methods carry it in the body.
+ */
+export const HEADER_ENVELOPE = 'x-se-e';
+/** Largest header value the client sends; bigger GETs fall back to a POST transport. */
+export const MAX_HEADER_ENVELOPE_LENGTH = 6000;
 /** Response header that marks a response body as an envelope. */
 export const HEADER_RESPONSE = 'x-se-r';
 /** Response header carrying server time (ms) so clients can correct clock skew. */

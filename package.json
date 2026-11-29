@@ -11,6 +11,9 @@
   ],
   "license": "UNLICENSED",
   "author": "Adarsh Hatkar",
+  "bin": {
+    "secure-envelope": "./dist/cli.mjs"
+  },
   "files": [
     "dist"
   ],
@@ -60,6 +63,26 @@
         "types": "./dist/server/index.d.cts",
         "default": "./dist/server/index.cjs"
       }
+    },
+    "./fastify": {
+      "import": {
+        "types": "./dist/fastify/index.d.ts",
+        "default": "./dist/fastify/index.js"
+      },
+      "require": {
+        "types": "./dist/fastify/index.d.cts",
+        "default": "./dist/fastify/index.cjs"
+      }
+    },
+    "./express": {
+      "import": {
+        "types": "./dist/express/index.d.ts",
+        "default": "./dist/express/index.js"
+      },
+      "require": {
+        "types": "./dist/express/index.d.cts",
+        "default": "./dist/express/index.cjs"
+      }
     }
   },
   "publishConfig": {
@@ -83,7 +106,9 @@
     "@noble/hashes": "^2.4.0"
   },
   "devDependencies": {
+    "@types/express": "^5.0.6",
     "@types/node": "^26.6.6",
+    "express": "^5.3.0",
     "fastify": "^5.12.8",
     "oxfmt": "^0.79.0",
     "oxlint": "^1.94.0",

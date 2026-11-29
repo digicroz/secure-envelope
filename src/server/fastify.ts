@@ -1,58 +1,16 @@
 /* oxlint-disable typescript/consistent-return -- async Fastify hooks return the reply only when they answer the request */
-import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 
-import {
-  DEFAULT_CLOCK_SKEW_SECONDS,
-  DEFAULT_MAX_AGE_SECONDS,
-  HEADER_REQUEST,
-  HEADER_RESPONSE,
-  HEADER_SERVER_TIME,
-  compilePathRules,
-  deriveClientSecret,
-  getUnsupportedReason,
-  openRequest,
-  parseRequestEnvelope,
-  sealResponse,
-} from '../core/index.js';
-import type { EnvelopeMode, OpenFailure, PathRule } from '../core/index.js';
-import { createMemoryReplayStore } from './replay-store.js';
-import type { ReplayStore } from './replay-store.js';
+import { HEADER_RESPONSE, HEADER_SERVER_TIME } from '../core/index.js';
+import { createEnvelopeGuard, parseQuery, restoreBody } from './guard.js';
+import type { EnvelopeSession, SecureEnvelopeOptions } from './guard.js';
 
-export interface SecureEnvelopeEvent {
-  readonly type: 'rejected' | 'plaintext';
-  readonly reason: OpenFailure | 'plaintext';
-  readonly method: string;
-  readonly path: string;
-  readonly clientId?: string;
-}
-
-export interface SecureEnvelopeFastifyOptions {
-  /** Server master key. Never ship it to clients. */
-  readonly masterKey: string;
-  /** Current mode. Called per request, so cache it yourself. */
-  readonly getMode: () => EnvelopeMode | Promise<EnvelopeMode>;
-  /** Defaults to an in-memory store. */
-  readonly replayStore?: ReplayStore;
-  /** Only these pathnames are protected. Default: all. */
-  readonly include?: readonly PathRule[];
-  /** These pathnames are never required to be sealed (sealed requests are still opened). */
-  readonly ignore?: readonly PathRule[];
+export interface SecureEnvelopeFastifyOptions extends SecureEnvelopeOptions {
   /**
    * Project-specific escape hatch: return true to never require sealing for a request.
    * Requests the envelope cannot carry (streaming, SSE, multipart, ...) are exempt automatically.
    */
   readonly exempt?: (request: FastifyRequest) => boolean;
-  /** Return null to disable a client id. Default: derive from the master key. */
-  readonly resolveClientSecret?: (clientId: string) => string | null | Promise<string | null>;
-  readonly maxAgeSeconds?: number;
-  readonly clockSkewSeconds?: number;
-  /** Called on rejected requests and, in monitor mode, on plaintext requests. */
-  readonly onEvent?: (event: SecureEnvelopeEvent) => void;
-}
-
-interface Session {
-  readonly secret: string;
-  readonly nonce: string;
 }
 
 const NO_BODY_STATUS = new Set([101, 204, 205, 304]);
@@ -86,111 +44,45 @@ async function collectPayload(payload: unknown): Promise<string> {
 }
 
 /**
- * Adds envelope hooks to a Fastify instance (and its child plugins registered afterwards).
- * Request pathname and method are verified against the sealed copy, then the sealed
- * method/url/body replace the transport ones so downstream handlers (e.g. tRPC) see the original.
+ * Adds envelope hooks to a Fastify instance (and child plugins registered afterwards).
+ * Works with plain REST routes and with tRPC's Fastify adapter.
  */
 export function registerSecureEnvelope(
   app: FastifyInstance,
   options: SecureEnvelopeFastifyOptions,
 ): void {
-  const store = options.replayStore ?? createMemoryReplayStore();
-  const isIncluded = options.include ? compilePathRules(options.include) : () => true;
-  const isIgnored = options.ignore ? compilePathRules(options.ignore) : () => false;
-  const maxAge = options.maxAgeSeconds ?? DEFAULT_MAX_AGE_SECONDS;
-  const skew = options.clockSkewSeconds ?? DEFAULT_CLOCK_SKEW_SECONDS;
-  const ttlSeconds = maxAge + skew + 5;
-  const sessions = new WeakMap<FastifyRequest, Session>();
-
-  const reject = (
-    request: FastifyRequest,
-    reply: FastifyReply,
-    pathname: string,
-    reason: OpenFailure | 'plaintext',
-    clientId?: string,
-  ): FastifyReply => {
-    options.onEvent?.({
-      type: 'rejected',
-      reason,
-      method: request.method,
-      path: pathname,
-      ...(clientId === undefined ? {} : { clientId }),
-    });
-    // Same generic answer for every failure; server time lets clients fix clock skew.
-    return reply
-      .header(HEADER_SERVER_TIME, String(Date.now()))
-      .code(400)
-      .send({ status: 'error', message: 'bad_request' });
-  };
+  const guard = createEnvelopeGuard(options);
+  const sessions = new WeakMap<FastifyRequest, EnvelopeSession>();
 
   app.addHook('preHandler', async (request, reply) => {
-    const pathname = request.url.split('?')[0] ?? '';
-    if (!isIncluded(pathname)) {
-      return;
-    }
-
-    if (request.headers[HEADER_REQUEST] === undefined) {
-      const exempt =
-        getUnsupportedReason({
-          method: request.method,
-          header: (name) => {
-            const value = request.headers[name];
-            return Array.isArray(value) ? value.join(',') : value;
-          },
-        }) !== null ||
-        isIgnored(pathname) ||
-        options.exempt?.(request) === true;
-      if (exempt) {
-        return;
-      }
-      const mode = await options.getMode();
-      if (mode === 'enforce') {
-        return reject(request, reply, pathname, 'plaintext');
-      }
-      if (mode === 'monitor') {
-        options.onEvent?.({
-          type: 'plaintext',
-          reason: 'plaintext',
-          method: request.method,
-          path: pathname,
-        });
-      }
-      return;
-    }
-
-    // Sealed requests are always opened, whatever the mode, so debugging with `off` never breaks clients.
-    const envelope = parseRequestEnvelope(request.body);
-    if (envelope === null) {
-      return reject(request, reply, pathname, 'malformed');
-    }
-    const secret =
-      (await options.resolveClientSecret?.(envelope.c)) ??
-      (options.resolveClientSecret ? null : deriveClientSecret(options.masterKey, envelope.c));
-    if (secret === null) {
-      return reject(request, reply, pathname, 'client', envelope.c);
-    }
-    const opened = openRequest({
-      envelope,
-      secret,
-      now: Date.now(),
-      maxAgeSeconds: maxAge,
-      clockSkewSeconds: skew,
+    const result = await guard.inspect({
+      method: request.method,
+      path: request.url.split('?')[0] ?? '',
+      header: (name) => {
+        const value = request.headers[name];
+        return Array.isArray(value) ? value.join(',') : value;
+      },
+      body: request.body,
+      exempt: options.exempt?.(request) ?? false,
     });
-    if (!opened.ok) {
-      return reject(request, reply, pathname, opened.reason, envelope.c);
+
+    if (result.action === 'pass') {
+      return;
     }
-    const { value } = opened;
-    if ((value.url.split('?')[0] ?? '') !== pathname) {
-      return reject(request, reply, pathname, 'mismatch', envelope.c);
-    }
-    if (!(await store.claim(`${value.clientId}:${value.nonce}`, ttlSeconds))) {
-      return reject(request, reply, pathname, 'replay', envelope.c);
+    if (result.action === 'reject') {
+      // Same generic answer for every failure; server time lets clients fix clock skew.
+      return reply
+        .header(HEADER_SERVER_TIME, String(result.serverTime))
+        .code(400)
+        .send({ status: 'error', message: 'bad_request' });
     }
 
-    sessions.set(request, { secret, nonce: value.nonce });
-    request.raw.method = value.method;
-    request.raw.url = value.url;
-    request.body = value.body;
+    sessions.set(request, result.session);
+    request.raw.method = result.request.method;
+    request.raw.url = result.request.url;
+    // Fastify parsed the query from the transport URL before this hook ran.
+    request.query = parseQuery(result.request.url);
+    request.body = restoreBody(request.body, result.request.body);
   });
 
   app.addHook('onSend', async (request, reply, payload) => {
@@ -208,8 +100,6 @@ export function registerSecureEnvelope(
       .header(HEADER_SERVER_TIME, String(Date.now()))
       .header('content-type', 'application/json; charset=utf-8')
       .removeHeader('content-length');
-    return JSON.stringify(
-      sealResponse({ secret: session.secret, requestNonce: session.nonce, contentType, body }),
-    );
+    return guard.seal(session, contentType, body);
   });
 }
