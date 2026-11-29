@@ -73,7 +73,7 @@ export function registerSecureEnvelope(
       // Same generic answer for every failure; server time lets clients fix clock skew.
       return reply
         .header(HEADER_SERVER_TIME, String(result.serverTime))
-        .code(400)
+        .code(result.status)
         .send({ status: 'error', message: 'bad_request' });
     }
 

@@ -16,7 +16,13 @@ let close = (): void => undefined;
 beforeAll(async () => {
   const app = express();
   app.use(express.json());
-  app.use(secureEnvelopeExpress({ masterKey: MASTER, getMode: () => mode, ignore: ['/open/**'] }));
+  app.use(
+    secureEnvelopeExpress({
+      masterKey: MASTER,
+      getMode: () => mode,
+      ignore: ['/open/**', '/events'],
+    }),
+  );
   app.get('/users', (req, res) => {
     res.json({ method: req.method, query: req.query });
   });
@@ -64,7 +70,7 @@ describe('express adapter', () => {
     expect(await put.json()).toEqual({ id: '7', body: { name: 'a' } });
   });
 
-  it('enforces plaintext rejection but exempts ignored paths and SSE', async () => {
+  it('enforces plaintext rejection but exempts ignored paths', async () => {
     expect((await fetch(`${base}/users`)).status).toBe(400);
     expect((await fetch(`${base}/open/ping`)).status).toBe(200);
     const sse = await fetch(`${base}/events`, { headers: { accept: 'text/event-stream' } });

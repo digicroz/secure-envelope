@@ -54,7 +54,7 @@ export function secureEnvelopeExpress(
       return;
     }
     if (result.action === 'reject') {
-      res.statusCode = 400;
+      res.statusCode = result.status;
       res.setHeader(HEADER_SERVER_TIME, String(result.serverTime));
       res.setHeader('content-type', 'application/json; charset=utf-8');
       res.end(JSON.stringify({ status: 'error', message: 'bad_request' }));

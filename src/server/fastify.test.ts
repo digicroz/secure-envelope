@@ -103,12 +103,16 @@ describe('fastify + client', () => {
     expect(res.status).toBe(200);
   });
 
-  it('exempts streaming requests automatically', async () => {
+  it('does not let request headers exempt a request from enforce', async () => {
     const { baseFetch } = await setup('enforce');
-    const stream = await baseFetch('http://x.test/api/foo', {
-      headers: { 'trpc-accept': 'application/jsonl' },
+    const res = await baseFetch('http://x.test/api/foo', {
+      headers: {
+        'trpc-accept': 'application/jsonl',
+        accept: 'text/event-stream',
+        range: 'bytes=0-',
+      },
     });
-    expect(stream.status).toBe(200);
+    expect(res.status).toBe(400);
   });
 
   it('rejects a sealed request sent to a different path', async () => {

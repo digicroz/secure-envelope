@@ -5,9 +5,9 @@ Encrypted, replay-protected request/response envelope for HTTP APIs. A client se
 response. Built to make bot attacks (edit the body and resend, replay captured requests) expensive.
 
 Works with **Fastify** and **Express**, for **plain REST** routes and **tRPC**, from **browsers,
-Next.js, React Native, Node servers** and anything that can implement the protocol. Requests the
-envelope cannot carry (streaming, SSE, file uploads, ...) are skipped automatically, and you can
-exclude more by path or by logic.
+Next.js, React Native, Node servers** and anything that can implement the protocol. Endpoints that
+cannot carry it (streaming, SSE, file uploads, ...) are excluded by explicit server-side rules; no
+request header can ever exempt a request.
 
 > **Not authentication.** A secret shipped in a client can be extracted. This raises the cost of
 > attacks and blocks replay and tampering; keep real auth (JWT, sessions) and rate limits in place.
@@ -21,7 +21,7 @@ exclude more by path or by logic.
 5. [Server: any other framework](#5-server-any-other-framework)
 6. [Mode switch and stores](#6-mode-switch-and-stores)
 7. [Client](#7-client) (fetch, tRPC, axios, React Native)
-8. [Excluding requests](#8-excluding-requests)
+8. [Excluding requests](#8-excluding-requests), [revoking and rate limiting](#8b-revoking-clients-and-rate-limiting), [failing closed](#8c-fail-closed)
 9. [How it works](#9-how-it-works)
 10. [Hardening and development](#10-hardening-and-development)
 
@@ -198,7 +198,7 @@ per-process memory, which is fine for one process. With several workers or insta
 store (`createRedisReplayStore`, or your own implementation of `ReplayStore`), otherwise a replay can
 hit a different worker.
 
-Other options: `maxAgeSeconds` (60), `clockSkewSeconds` (5), `resolveClientSecret(id)` (return `null`
+Other options: `rateLimit` (see 8b), `maxAgeSeconds` (60), `clockSkewSeconds` (5), `resolveClientSecret(id)` (return `null`
 to block a client), `exempt(request)`, `onEvent(event)` (rejections and, in monitor mode, plaintext).
 
 ## 7. Client
@@ -238,58 +238,101 @@ languages, implement the [protocol](#9-how-it-works) and verify against the unit
 
 ## 8. Excluding requests
 
-### 8.1 Automatic (nothing to configure)
+### 8.1 The rule: only the server decides
 
-Some requests cannot be carried by the envelope. Client and server both skip them with
-`getUnsupportedReason`, so such requests are sent and accepted in plaintext, even in `enforce`:
+In `enforce` mode a plaintext request is accepted **only** if the server's own configuration says so:
+a path matching `ignore`, or the server-side `exempt(request)` function. **Request headers can never
+exempt a request.** Adding `trpc-accept: ...jsonl`, `Accept: text/event-stream`, `Upgrade`, `Range`,
+or a multipart/octet-stream content type does nothing, so a client cannot talk its way around
+`enforce`. The only built-in exemption is `OPTIONS` (CORS preflight, which carries no data).
 
-| Request                                                | Why                              |
-| ------------------------------------------------------ | -------------------------------- |
-| `OPTIONS`, `HEAD`                                      | no body (CORS preflight, probes) |
-| SSE (`accept: text/event-stream`)                      | long-lived stream                |
-| tRPC streaming (`trpc-accept: ...jsonl`)               | needs an incremental response    |
-| Websocket upgrades (`upgrade` header)                  | not HTTP request/response        |
-| `multipart/form-data`, `application/octet-stream`      | uploads                          |
-| FormData / Blob / ArrayBuffer / stream bodies (client) | cannot be sealed as text         |
-| `Range` requests                                       | partial content downloads        |
+So every endpoint that cannot use the envelope must be listed on the server:
 
-Sealed responses are buffered before sending, so streaming cannot be sealed. Use a normal (batch)
-link for protected traffic and opt into streaming only where plaintext is acceptable.
+| Endpoint kind                            | Why it cannot be sealed       | What to do                                    |
+| ---------------------------------------- | ----------------------------- | --------------------------------------------- |
+| SSE / event streams                      | long-lived stream             | `ignore` its exact path                       |
+| tRPC streaming (`httpBatchStreamLink`)   | needs an incremental response | use a normal batch link, or `ignore` the path |
+| File uploads (multipart / octet-stream)  | body cannot be sealed as text | `ignore` the exact upload path                |
+| File downloads, `Range` requests         | binary / partial content      | `ignore` the exact path                       |
+| Webhooks, OAuth callbacks, health checks | third parties cannot seal     | `ignore` the exact path                       |
+| `HEAD` requests                          | no body                       | `ignore` the path, or avoid them              |
 
-### 8.2 By path
+Sealed responses are buffered before sending, so streaming cannot be sealed.
+
+### 8.2 By path (server)
 
 `include` limits protection to some paths; `ignore` carves out exceptions. Rules are exact strings,
-globs (`*` = one path segment, `**` = anything) or RegExps, matched against the pathname.
+globs (`*` = one path segment, `**` = anything) or RegExps, matched against the pathname. **Prefer
+exact strings**: a loose glob such as `/api/**/export` exempts more than you intend.
 
 ```ts
 include: ['/api/**', /^\/trpc\//],
-ignore: ['/api/webhooks/**', '/api/health', /\/download$/],
+ignore: ['/api/webhooks/stripe', '/api/health', '/trpc/app/dashboard.liveFeed'],
 ```
 
-Typical entries: payment/webhook callbacks (third parties cannot seal), health checks, file
-downloads, OAuth redirects, SSE endpoints.
+Path tricks cannot widen an exemption. The server matches the raw path **and** a normalized form
+(percent-decoded, duplicate slashes and `.`/`..` resolved, no trailing slash): a path is protected if
+**either** spelling is in `include`, and ignored only if **both** spellings match `ignore`. Variants
+like `//api/x`, `/api//x`, `/%61pi/x`, `/other/../api/x` or `/api/x/` are therefore still protected. Also
+set your router to reject odd spellings (Fastify: `routerOptions: { ignoreDuplicateSlashes: true }`).
 
-### 8.3 By logic
+A sealed request is opened on any path, whether or not it is in `include`/`ignore`.
 
-- Client: `skip({ url, method, headers })` returns `true` to send in plaintext.
-- Server: `exempt(request)` returns `true` to never require sealing.
+### 8.3 By logic (server)
+
+`exempt(request)` returns `true` to never require sealing for a request. It runs on the server, so it
+must not trust anything the client controls (do not exempt based on a header the client can set,
+unless that header is itself verified, for example an API key you check).
 
 ```ts
-createSecureFetch({ ..., skip: ({ headers }) => headers.has('x-public-call') });
-registerSecureEnvelope(app, { ..., exempt: (req) => req.headers['x-api-key'] !== undefined });
+registerSecureEnvelope(app, { ..., exempt: (req) => isInternalNetwork(req.ip) });
 ```
 
-### 8.4 Making a rule apply everywhere
+### 8.4 Client side (convenience only)
 
-Add a case to `getUnsupportedReason` in `src/core/unsupported.ts`. Client and server share it.
+The client decides what to _send_ sealed. This never grants an exemption: the server still applies
+its own rules. The client skips, and sends in plaintext, requests the envelope cannot carry:
+`OPTIONS`/`HEAD`, SSE, tRPC streaming, websocket upgrades, multipart/octet-stream, `Range`, and
+FormData/Blob/stream bodies, plus anything matching its own `ignore` or `skip({ url, method, headers })`.
+If such a request goes to a path the server does not `ignore`, `enforce` rejects it. That is the
+intended failure: list the path on the server.
 
-### 8.5 Keep client and server in sync
+To make a skip rule apply to both client and server helpers, add a case to `getUnsupportedReason`
+in `src/core/unsupported.ts` (used by the client).
 
-- The **client** `ignore`/`skip` decides what is not sealed; the **server** `ignore`/`exempt` decides
-  what may arrive unsealed in `enforce`.
-- A path ignored only on the client is rejected by the server in `enforce` (400).
-- A path ignored only on the server is simply sealed anyway (still opened normally).
-- Safest: put the same list in both. A sealed request is always opened, so extra sealing never hurts.
+### 8.5 Keep the lists in sync
+
+- Server `ignore`/`exempt`: what may arrive unsealed.
+- Client `ignore`/`skip`: what is not sealed.
+- A path ignored only on the client is rejected in `enforce`; a path ignored only on the server is
+  sealed anyway and opened normally. Keep the same list in both.
+
+## 8b. Revoking clients and rate limiting
+
+- **Block a client id** without rotating the master key: return `null` from `resolveClientSecret`.
+  The backend example reads a block list from an env var and a Redis set.
+- **Rate limit per client id**: `rateLimit: { limit: 3000, windowSeconds: 60, limiter }`. Over the
+  limit the server answers `429` (only clients holding a valid secret ever see it). The default
+  limiter is in-memory; use `createRedisRateLimiter(redis)` (or your own `RateLimiter`) with several
+  workers. A limiter outage never takes the API down.
+- **New client id per release**: derive a new secret per release, then block the old id once the old
+  build is retired. The id is part of the sealed envelope, so a leaked build stops working when
+  blocked.
+- Unauthenticated floods (no valid secret) are not rate limited here: use your framework's limiter
+  (`@fastify/rate-limit`, `express-rate-limit`) per IP.
+
+## 8c. Fail closed
+
+- Run in `enforce` once clients are rolled out. `monitor` and `off` accept plaintext, so they are
+  rollout/debug modes, not protection.
+- Make the master key a required setting (a missing key should stop the server, not disable the
+  feature).
+- If your mode lives in Redis/DB, decide the fallback when the store is unreachable at startup.
+  Prefer `enforce`.
+- The client throws on a successful response to a sealed request that is not sealed
+  (`requireSealedResponse`, default on), so a network attacker cannot feed it fake data. Unsealed
+  errors (rejections, gateway failures) still pass through. The client trusts the server clock
+  header only from sealed responses and from the server's 400 rejection.
 
 ## 9. How it works
 

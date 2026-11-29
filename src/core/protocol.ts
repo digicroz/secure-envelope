@@ -42,7 +42,8 @@ export type OpenFailure =
   | 'future'
   | 'decrypt'
   | 'mismatch'
-  | 'replay';
+  | 'replay'
+  | 'rate';
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 

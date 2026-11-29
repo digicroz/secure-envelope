@@ -35,6 +35,11 @@ export interface SecureFetchOptions {
     readonly method: string;
     readonly headers: Headers;
   }) => boolean;
+  /**
+   * Reject (throw on) a successful response to a sealed request that is not sealed, which stops
+   * a network attacker from feeding the client fake data. Default true.
+   */
+  readonly requireSealedResponse?: boolean;
   /** Clock override for tests. */
   readonly now?: () => number;
 }
@@ -72,6 +77,7 @@ export function createSecureFetch(options: SecureFetchOptions): FetchLike {
   const now = options.now ?? Date.now;
   const isIncluded = options.include ? compilePathRules(options.include) : () => true;
   const isIgnored = options.ignore ? compilePathRules(options.ignore) : () => false;
+  const requireSealedResponse = options.requireSealedResponse ?? true;
   let clockOffsetMs = 0;
 
   const send = async (url: URL, init: RequestInit, method: string): Promise<Response> => {
@@ -101,11 +107,19 @@ export function createSecureFetch(options: SecureFetchOptions): FetchLike {
           }),
     });
 
+    const isSealed = response.headers.get(HEADER_RESPONSE) !== null;
+    // Server time is trusted only from sealed responses and from the server's 400 rejection,
+    // so an arbitrary spoofed response cannot move the clock.
     const serverTime = Number(response.headers.get(HEADER_SERVER_TIME));
-    if (Number.isFinite(serverTime) && serverTime > 0) {
+    if (Number.isFinite(serverTime) && serverTime > 0 && (isSealed || response.status === 400)) {
       clockOffsetMs = serverTime - now();
     }
-    if (response.headers.get(HEADER_RESPONSE) === null) {
+    if (!isSealed) {
+      // Errors (rejections, gateway failures) are never sealed and carry no data. A successful
+      // answer to a sealed request that is not sealed was not produced by our server.
+      if (requireSealedResponse && response.status < 400) {
+        throw new Error('secure-envelope: expected a sealed response');
+      }
       return response;
     }
     const opened = openResponse({
