@@ -99,7 +99,8 @@
     "lint:check": "oxlint --type-aware --deny-warnings",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "prepublishOnly": "npm run check && npm run build"
+    "prepublishOnly": "npm run check && npm run build",
+    "publish:patch": "npm version patch && npm publish && git push --follow-tags"
   },
   "dependencies": {
     "@noble/ciphers": "^2.4.0",
